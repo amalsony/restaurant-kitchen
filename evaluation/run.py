@@ -18,6 +18,40 @@ from .reference import answer_for
 from .score import score_plan
 
 PROJECT_ROOT = DATA_DIR.parent
+AGENT_STAGES = {
+    "head_chef": ("Head Chef", "Coordinating the kitchen."),
+    "pantry": ("Pantry Chef", "Checking stock and approved substitutions."),
+    "recipe": ("Recipe Developer", "Choosing recipes and allocating ingredients."),
+    "cook": ("Line Cook", "Scheduling steps around equipment and deadlines."),
+    "validator": ("Validator", ""),
+    "expeditor": ("Expeditor", "Reviewing the service and any unserved orders."),
+}
+
+
+def _show_agent_event(event: JsonObject) -> None:
+    stage = event["stage"]
+    name, task = AGENT_STAGES[stage]
+    repairing = event["round"] == 1
+    phase = "Repair" if repairing else "First pass"
+    label = f"[{phase}] {name}"
+    if event.get("started"):
+        if stage == "head_chef" and repairing:
+            task = "Deciding where to restart after feedback."
+        print(f"\n{label} | {task}", flush=True)
+    elif "output" in event:
+        output = json.dumps(event["output"], indent=2, ensure_ascii=False)
+        print(f"{label} output\n{output}", flush=True)
+    elif "restart_at" in event:
+        restart, _ = AGENT_STAGES[event["restart_at"]]
+        print(f"{label} | Restarting at {restart}.", flush=True)
+    elif "accepted_revision" in event:
+        plan = "revised plan" if event["accepted_revision"] else "first plan"
+        print(f"{label} | Returning the {plan}.", flush=True)
+    elif stage == "validator":
+        issues = event["issues"]
+        print(f"\n{label} | {len(issues)} plan violations detected.", flush=True)
+        for issue in issues:
+            print(f"  - {issue['message']}", flush=True)
 
 
 def _input_scenario(record: JsonObject) -> JsonObject:
@@ -57,7 +91,11 @@ def main() -> None:
     parser.add_argument("--run-date", type=date.fromisoformat, default=date.today(),
                         help="Date the plans were generated, in YYYY-MM-DD format.")
     parser.add_argument("--output", type=Path, help="Destination JSONL log.")
+    parser.add_argument("--show-agents", action="store_true",
+                        help="Stream agent tasks and JSON outputs during a multi-agent run.")
     args = parser.parse_args()
+    if args.show_agents and args.system != "multi":
+        parser.error("--show-agents requires the multi-agent system (multi).")
 
     catalog = read_json(DATA_DIR / "recipes.json")
     records = read_jsonl(DATA_DIR / f"{args.split}.jsonl")
@@ -121,10 +159,15 @@ def main() -> None:
                 row["status"] = "missing"
         else:
             client = OpenAIClient(model)
-            run = teamwork.run if teamwork else single_agent.run
             started = perf_counter()
             try:
-                result = run(client, scenario, catalog)
+                if teamwork is not None:
+                    if args.show_agents:
+                        print(f"\n{case_id} | {len(scenario['orders'])} customer orders", flush=True)
+                    result = teamwork.run(client, scenario, catalog,
+                                          on_event=_show_agent_event if args.show_agents else None)
+                else:
+                    result = single_agent.run(client, scenario, catalog)
             except ModelOutputError as exc:
                 row["output_error"] = str(exc)
                 _score_run(row, scenario, catalog, answer, {}, None)
@@ -138,8 +181,12 @@ def main() -> None:
         rows.append(row)
         outcome = row["status"]
         if outcome == "scored":
-            outcome = "passed" if row["score"]["passed"] else "failed"
-        print(f"{case_id} {outcome}")
+            score = row["score"]
+            outcome = "passed" if score["passed"] else "failed"
+            if args.show_agents:
+                outcome += (f" | {score['valid_orders_served']}/{score['achievable_orders']} "
+                            "achievable orders served")
+        print(f"{case_id} {outcome}", flush=args.show_agents)
 
     suffix = f"-{args.id}" if args.id else ""
     output = args.output or PROJECT_ROOT / "results" / f"{args.split}-{args.system}{suffix}.jsonl"

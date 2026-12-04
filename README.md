@@ -123,6 +123,13 @@ python3 -m evaluation.run single --split test --model YOUR_MODEL
 python3 -m evaluation.run multi --split test --model YOUR_MODEL
 ```
 
+For a live demo, run one scenario and display each agent’s task and JSON output
+as it happens. The trace also shows validation feedback and any repair decision.
+
+```sh
+python3 -m evaluation.run multi --split dev --id dev-05 --model YOUR_MODEL --show-agents
+```
+
 For the web baseline, generate one prompt per case. Paste each into a fresh
 ChatGPT chat and save its first reply as `SCENARIO_ID.txt` in a replies
 directory. Record elapsed seconds from sending the prompt to the completed

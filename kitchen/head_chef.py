@@ -53,48 +53,62 @@ class HeadChef:
     def with_teammate_agents(cls) -> "HeadChef":
         return cls(_load_agent("line_cook"), _load_agent("expeditor"))
 
-    def run(self, client: ModelClient, scenario: JsonObject, catalog: JsonObject) -> PlanRun:
+    def run(self, client: ModelClient, scenario: JsonObject, catalog: JsonObject, *,
+            on_event: Callable[[JsonObject], None] | None = None) -> PlanRun:
+        """Coordinate the service and optionally report progress as each stage runs."""
         trace: list[JsonObject] = []
-        pantry = pantry_chef.run(client, scenario, catalog, feedback=[])
-        trace.append({"stage": "pantry", "round": 0, "output": pantry})
-        draft = recipe_developer.run(client, scenario, catalog, pantry, feedback=[])
-        trace.append({"stage": "recipe", "round": 0, "output": draft})
-        initial = self.cook(client, scenario, catalog, draft, feedback=[])
-        trace.append({"stage": "cook", "round": 0, "output": initial})
+
+        def emit(event: JsonObject) -> None:
+            if on_event is not None:
+                on_event(event)
+
+        def record(event: JsonObject) -> None:
+            trace.append(event)
+            emit(event)
+
+        def invoke(stage: str, round_number: int, run: Stage, *inputs: JsonObject,
+                   **kwargs: list[JsonObject]) -> JsonObject:
+            emit({"stage": stage, "round": round_number, "started": True})
+            output = run(client, scenario, catalog, *inputs, **kwargs)
+            record({"stage": stage, "round": round_number, "output": output})
+            return output
+
+        emit({"stage": "head_chef", "round": 0, "started": True})
+        pantry = invoke("pantry", 0, pantry_chef.run, feedback=[])
+        draft = invoke("recipe", 0, recipe_developer.run, pantry, feedback=[])
+        initial = invoke("cook", 0, self.cook, draft, feedback=[])
         initial_report = validate(scenario, catalog, initial)
         errors = [asdict(issue) for issue in initial_report.issues]
-        review = self.expeditor(client, scenario, catalog, initial, validation_issues=errors)
-        trace.append({"stage": "expeditor", "round": 0, "output": review})
+        emit({"stage": "validator", "round": 0, "issues": errors})
+        review = invoke("expeditor", 0, self.expeditor, initial, validation_issues=errors)
         feedback = errors + _review_issues(review)
         if not feedback:
+            emit({"stage": "head_chef", "round": 0, "accepted_revision": False})
             return PlanRun(initial, initial, trace)
 
+        emit({"stage": "head_chef", "round": 1, "started": True})
         route = client.complete(
             ROUTING_INSTRUCTION, {"scenario": scenario, "plan": initial, "issues": feedback}
         ).get("stage")
         # Restart early enough to address every reported issue.
         required_stage = min(STAGES.index(issue["stage"]) for issue in feedback)
         selected = min(required_stage, STAGES.index(route)) if route in STAGES else required_stage
-        trace.append({"stage": "head_chef", "round": 1,
-                      "restart_at": STAGES[selected], "issues": feedback})
+        record({"stage": "head_chef", "round": 1,
+                "restart_at": STAGES[selected], "issues": feedback})
 
         if selected == 0:
-            pantry = pantry_chef.run(client, scenario, catalog, feedback=feedback)
-            trace.append({"stage": "pantry", "round": 1, "output": pantry})
+            pantry = invoke("pantry", 1, pantry_chef.run, feedback=feedback)
         if selected <= 1:
-            draft = recipe_developer.run(client, scenario, catalog, pantry, feedback=feedback)
-            trace.append({"stage": "recipe", "round": 1, "output": draft})
-        revised = self.cook(client, scenario, catalog, draft, feedback=feedback)
-        trace.append({"stage": "cook", "round": 1, "output": revised})
+            draft = invoke("recipe", 1, recipe_developer.run, pantry, feedback=feedback)
+        revised = invoke("cook", 1, self.cook, draft, feedback=feedback)
         revised_report = validate(scenario, catalog, revised)
-        revised_review = self.expeditor(
-            client, scenario, catalog, revised,
-            validation_issues=[asdict(issue) for issue in revised_report.issues],
-        )
-        trace.append({"stage": "expeditor", "round": 1, "output": revised_review})
+        revised_errors = [asdict(issue) for issue in revised_report.issues]
+        emit({"stage": "validator", "round": 1, "issues": revised_errors})
+        revised_review = invoke("expeditor", 1, self.expeditor, revised,
+                                validation_issues=revised_errors)
 
         initial_rank = (plan_rank(initial_report), -len(review["issues"]))
         revised_rank = (plan_rank(revised_report), -len(_review_issues(revised_review)))
         final = revised if revised_rank >= initial_rank else initial
-        trace.append({"stage": "head_chef", "round": 1, "accepted_revision": final is revised})
+        record({"stage": "head_chef", "round": 1, "accepted_revision": final is revised})
         return PlanRun(initial, final, trace)
